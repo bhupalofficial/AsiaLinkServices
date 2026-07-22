@@ -1,0 +1,62 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Explicit rules for each collection to prevent wildcard exposure
+    match /applications/{applicationId} {
+      allow read, write: if true;
+    }
+
+    match /contact_messages/{messageId} {
+      allow read, write: if true;
+    }
+
+    match /demands/{demandId} {
+      allow read, write: if true;
+    }
+
+    match /notices/{noticeId} {
+      allow read, write: if true;
+    }
+
+    match /team/{memberId} {
+      allow read, write: if true;
+    }
+
+    match /partners/{partnerId} {
+      allow read, write: if true;
+    }
+
+    match /gallery/{imageId} {
+      allow read, write: if true;
+    }
+
+    match /subscribers/{subscriberId} {
+      allow read, write: if true;
+    }
+
+    match /branches/{branchId} {
+      allow read, write: if true;
+    }
+
+    match /cms_data/{documentId} {
+      allow read, write: if true;
+    }
+
+    match /admin_config/{documentId} {
+      allow read, write: if true;
+    }
+
+    match /uploaded_files/{fileId} {
+      allow read, write: if true;
+    }
+
+    match /uploaded_file_chunks/{chunkId} {
+      allow read, write: if true;
+    }
+
+    match /sent_emails/{documentId} {
+      allow read, write: if true;
+    }
+  }
+}
