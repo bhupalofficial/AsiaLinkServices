@@ -8,7 +8,7 @@
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js server.cjs db/database.js db/database.js.map",
+    "clean": "node -e \"import('fs').then(f => ['dist', 'server.js', 'server.cjs', 'db/database.js', 'db/database.js.map'].forEach(p => f.rmSync(p, {recursive: true, force: true})))\"",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
