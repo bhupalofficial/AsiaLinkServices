@@ -398,7 +398,7 @@ export default function App() {
 
     let intervalId: any;
     if (activePage !== "admin") {
-      intervalId = setInterval(fetchCmsData, 30000);
+      intervalId = setInterval(fetchCmsData, 8000);
     }
 
     return () => {
