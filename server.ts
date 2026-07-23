@@ -1957,8 +1957,15 @@ async function startServer() {
       delete staticPayload.gallery;
       delete staticPayload.branches;
 
+      staticPayload.updatedAt = new Date().toISOString();
+
       // Write static part to the persistent database
       db.saveCmsData(staticPayload);
+
+      // Trigger full database sync to Firestore for parallel app instances
+      syncFirebaseWithLocal().catch(err => {
+        console.warn("[BACKEND CMS] Background Firestore sync failed:", err.message);
+      });
 
       console.log(`[BACKEND CMS] Successfully saved updated CMS data and database tables.`);
 
