@@ -76,6 +76,47 @@ function readJsonFile<T>(filename: string, defaultValue: T): T {
   return defaultValue;
 }
 
+// Background sync queue helper for batching local JSON writes to Firestore
+const pendingSyncFiles = new Set<string>();
+let syncDebounceTimer: NodeJS.Timeout | null = null;
+
+function queueBackgroundFileSync(filename: string) {
+  if (!isFirebaseConnected || !dbFirebase || isSyncingInternal || isWipingActive) return;
+
+  const collectionsToSync = [
+    "applications.json", "contact_messages.json", "demands.json",
+    "notices.json", "team.json", "partners.json", "gallery.json",
+    "subscribers.json", "branches.json", "cms_data.json", "admin_config.json"
+  ];
+  if (!collectionsToSync.includes(filename)) return;
+
+  pendingSyncFiles.add(filename);
+
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+  }
+
+  syncDebounceTimer = setTimeout(() => {
+    processPendingSyncQueue().catch(err => {
+      console.warn("[SYNC ENGINE] Background queue sync failed:", err.message);
+    });
+  }, 100);
+}
+
+async function processPendingSyncQueue() {
+  if (isSyncingInternal || isWipingActive || pendingSyncFiles.size === 0) return;
+
+  const queued = Array.from(pendingSyncFiles);
+  pendingSyncFiles.clear();
+
+  if (queued.length === 1) {
+    await syncFirebaseWithLocal({ targetFile: queued[0] });
+  } else {
+    // Multiple files queued (e.g. bulk Admin CMS update) -> run full sync across all collections!
+    await syncFirebaseWithLocal();
+  }
+}
+
 // Low-level write helper
 function writeJsonFile<T>(filename: string, data: T): void {
   // Update the in-memory cache immediately to avoid stale reads
@@ -94,18 +135,9 @@ function writeJsonFile<T>(filename: string, data: T): void {
     }
     fs.writeFileSync(filePath, newContent, "utf-8");
 
-    // Trigger non-blocking Firestore sync if not already inside a sync loop
-    if (isFirebaseConnected && dbFirebase && !isSyncingInternal) {
-      const collectionsToSync = [
-        "applications.json", "contact_messages.json", "demands.json",
-        "notices.json", "team.json", "partners.json", "gallery.json",
-        "subscribers.json", "branches.json", "cms_data.json", "admin_config.json"
-      ];
-      if (collectionsToSync.includes(filename)) {
-        syncFirebaseWithLocal({ targetFile: filename }).catch(err => {
-          console.warn(`[SYNC ENGINE] Background sync triggered by write of ${filename} failed:`, err.message);
-        });
-      }
+    // Queue non-blocking Firestore sync if connected
+    if (isFirebaseConnected && dbFirebase && !isSyncingInternal && !isWipingActive) {
+      queueBackgroundFileSync(filename);
     }
   } catch (error) {
     console.error(`Error writing database file ${filename}:`, error);
@@ -674,88 +706,66 @@ export function setupFirebaseListeners() {
         if (!urlPath) return;
 
         if (change.type === "added" || change.type === "modified") {
-          const { targetPath } = getLocalFilePath(urlPath);
-          let shouldDownload = false;
+          try {
+            let base64Data = "";
+            if (data.isChunked && data.totalChunks) {
+              const docId = change.doc.id;
+              const chunks: string[] = [];
+              let missingChunk = false;
 
-          if (!fs.existsSync(targetPath)) {
-            shouldDownload = true;
-          } else if (change.type === "modified") {
-            shouldDownload = true;
-          } else if (change.type === "added") {
-            const localSize = fs.existsSync(targetPath) ? fs.statSync(targetPath).size : -1;
-            if (data.fileSize !== undefined) {
-              if (localSize !== data.fileSize) {
-                console.log(`[SYNC ENGINE] [REALTIME] File ${urlPath} size differs (local: ${localSize} bytes, remote: ${data.fileSize} bytes). Downloading...`);
-                shouldDownload = true;
+              for (let i = 0; i < data.totalChunks; i++) {
+                const chunkRef = doc(dbFirebase, "uploaded_file_chunks", `${docId}_chunk_${i}`);
+                const chunkSnap = await getDoc(chunkRef);
+                if (chunkSnap.exists()) {
+                  chunks.push(chunkSnap.data().data || "");
+                } else {
+                  missingChunk = true;
+                  break;
+                }
+              }
+              if (!missingChunk) {
+                base64Data = chunks.join("");
               }
             } else {
-              // Fallback for custom system files which must always sync if present in Firestore
-              if (urlPath === "/company_logo.png" || urlPath === "/favicon.png" || urlPath === "/Asia Link Services Company Profile.pdf" || urlPath.includes("hero_background.")) {
-                console.log(`[SYNC ENGINE] [REALTIME] Ensuring custom system file is synced: ${urlPath}. Downloading...`);
-                shouldDownload = true;
-              } else if (data.syncedAt) {
-                try {
-                  const localMtime = fs.statSync(targetPath).mtime.getTime();
-                  const remoteTime = new Date(data.syncedAt).getTime();
-                  // If remote is newer by more than 2 seconds, download it
-                  if (remoteTime > localMtime + 2000) {
-                    shouldDownload = true;
-                  }
-                } catch (statErr) {
-                  shouldDownload = true;
-                }
-              }
+              base64Data = data.base64Data || "";
             }
-          }
 
-          if (shouldDownload) {
-            console.log(`[SYNC ENGINE] [REALTIME] Syncing/Downloading file: ${urlPath}. Fetching chunks from Firestore...`);
-            try {
-              let base64Data = "";
-              if (data.isChunked && data.totalChunks) {
-                const docId = change.doc.id;
-                const chunks: string[] = [];
-                let missingChunk = false;
-
-                for (let i = 0; i < data.totalChunks; i++) {
-                  const chunkRef = doc(dbFirebase, "uploaded_file_chunks", `${docId}_chunk_${i}`);
-                  const chunkSnap = await getDoc(chunkRef);
-                  if (chunkSnap.exists()) {
-                    chunks.push(chunkSnap.data().data || "");
-                  } else {
-                    missingChunk = true;
-                    break;
-                  }
-                }
-                if (!missingChunk) {
-                  base64Data = chunks.join("");
-                }
+            if (base64Data) {
+              const { targetPath, distTargetPath } = getLocalFilePath(urlPath);
+              let buffer: Buffer;
+              if (base64Data.includes(";base64,")) {
+                const parts = base64Data.split(";base64,");
+                buffer = Buffer.from(parts[1], "base64");
               } else {
-                base64Data = data.base64Data || "";
+                buffer = Buffer.from(base64Data, "base64");
               }
 
-              if (base64Data) {
-                const { targetPath, distTargetPath } = getLocalFilePath(urlPath);
-                fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-                let buffer: Buffer;
-                if (base64Data.includes(";base64,")) {
-                  const parts = base64Data.split(";base64,");
-                  buffer = Buffer.from(parts[1], "base64");
-                } else {
-                  buffer = Buffer.from(base64Data, "base64");
+              let shouldWrite = false;
+              if (!fs.existsSync(targetPath)) {
+                shouldWrite = true;
+              } else {
+                try {
+                  const localBuf = fs.readFileSync(targetPath);
+                  if (!localBuf.equals(buffer)) {
+                    shouldWrite = true;
+                  }
+                } catch (e) {
+                  shouldWrite = true;
                 }
+              }
+
+              if (shouldWrite) {
+                fs.mkdirSync(path.dirname(targetPath), { recursive: true });
                 fs.writeFileSync(targetPath, buffer);
                 if (distTargetPath) {
                   fs.mkdirSync(path.dirname(distTargetPath), { recursive: true });
                   fs.writeFileSync(distTargetPath, buffer);
                 }
-
-
-                console.log(`[SYNC ENGINE] [REALTIME] Restored file: ${urlPath}`);
+                console.log(`[SYNC ENGINE] [REALTIME] Restored/Updated file locally across parallel apps: ${urlPath}`);
               }
-            } catch (err: any) {
-              console.log(`[SYNC ENGINE] [REALTIME] Failed to restore file ${urlPath}:`, err.message);
             }
+          } catch (err: any) {
+            console.log(`[SYNC ENGINE] [REALTIME] Failed to restore file ${urlPath}:`, err.message);
           }
         } else if (change.type === "removed") {
           console.log(`[SYNC ENGINE] [REALTIME] File deletion detected: ${urlPath}. Removing locally...`);
@@ -1323,6 +1333,7 @@ export const db = {
       if (typeof data.heroBgUrl === "string" && data.heroBgUrl.includes("hero_background.")) {
         data.heroBgUrl = data.heroBgUrl.split("?")[0];
       }
+      data.updatedAt = new Date().toISOString();
     }
     writeJsonFile("cms_data.json", data);
   },
@@ -1607,15 +1618,13 @@ export async function syncUploadedFilesFromFirebase() {
       if (!fs.existsSync(targetPath)) {
         shouldDownload = true;
       } else {
-        const localSize = fs.statSync(targetPath).size;
-        const localMtime = fs.statSync(targetPath).mtime.getTime();
-        const remoteTime = data.syncedAt ? new Date(data.syncedAt).getTime() : 0;
-
-        if (localSize !== buffer.length) {
-          console.log(`[FILE SYNC] Local file size (${localSize} bytes) differs from remote file size (${buffer.length} bytes) for: ${urlPath}. Overwriting...`);
-          shouldDownload = true;
-        } else if (remoteTime > localMtime + 2000) {
-          console.log(`[FILE SYNC] Remote file ${urlPath} is newer than local file (remote: ${remoteTime}, local: ${localMtime}). Overwriting...`);
+        try {
+          const localBuffer = fs.readFileSync(targetPath);
+          if (!localBuffer.equals(buffer)) {
+            console.log(`[FILE SYNC] Local file content differs from remote file for: ${urlPath}. Overwriting...`);
+            shouldDownload = true;
+          }
+        } catch (e) {
           shouldDownload = true;
         }
       }
